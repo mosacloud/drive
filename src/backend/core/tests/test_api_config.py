@@ -107,6 +107,7 @@ def test_api_config(is_authenticated):
         "ITEM_SOURCE_APPS": [],
         "SHARE_IMPORT_FILE_MAX_ROWS": 250,
         "theme_customization": {},
+        "APP_URLS": {},
     }
 
 

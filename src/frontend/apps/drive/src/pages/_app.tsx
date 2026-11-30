@@ -145,6 +145,8 @@ const MyAppInner = ({ Component, pageProps }: AppPropsWithLayout) => {
           href={removeQuotes(themeTokens.components.favicon.src)}
           type="image/png"
         />
+        <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+        <link rel="manifest" href="/site.webmanifest" />
       </Head>
       <QueryClientProvider client={queryClient}>
         <CunninghamProvider

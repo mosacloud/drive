@@ -28,10 +28,8 @@ permissions:
   contents: read
   id-token: write
 
-concurrency:
-  group: studio-release-check
-  cancel-in-progress: false
-
+# No concurrency group: the studio queues its checks of an app one after another, and a
+# group would drop every pending run but the newest.
 env:
   STUDIO: https://studio.mosa.cloud
 
@@ -68,19 +66,29 @@ jobs:
             BACKEND="mosacloud/drive-backend:$(grep -m1 'version' src/backend/pyproject.toml | cut -d'"' -f2)-mosa.$BUILD"
             FRONTEND="mosacloud/drive-frontend:$(jq -r .version src/frontend/apps/drive/package.json)-mosa.$BUILD"
           fi
+          # pin <variable> <repository>: checks the image in $<variable> and adds its digest,
+          # which pins exactly what was built even if the tag moves later. Not run in a
+          # subshell, so its exit ends the step.
           pin() {
-            local ref="$1" repo="$2"
-            if ! [[ "$ref" =~ ^$repo:[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}(@sha256:[0-9a-f]{64})?$ ]]; then
-              echo "::error::Not a $repo image: $ref"; exit 1
+            local name="$1" repo="$2" ref="${!1}" digest
+            if ! [[ "$ref" =~ ^$repo:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}(@sha256:[0-9a-f]{64})?$ ]]; then
+              echo "::error::Not a $repo image: $ref"
+              exit 1
             fi
-            # A digest pins exactly what was built, even if the tag moves later.
             if [[ "$ref" != *@sha256:* ]]; then
-              ref="$ref@$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)"
+              digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest) || digest=""
+              if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "::error::No digest found for $ref on Docker Hub"
+                exit 1
+              fi
+              ref="$ref@$digest"
             fi
-            echo "$ref"
+            printf -v "$name" '%s' "$ref"
           }
-          echo "backend=$(pin "$BACKEND" mosacloud/drive-backend)" >> "$GITHUB_OUTPUT"
-          echo "frontend=$(pin "$FRONTEND" mosacloud/drive-frontend)" >> "$GITHUB_OUTPUT"
+          pin BACKEND mosacloud/drive-backend
+          pin FRONTEND mosacloud/drive-frontend
+          echo "backend=$BACKEND" >> "$GITHUB_OUTPUT"
+          echo "frontend=$FRONTEND" >> "$GITHUB_OUTPUT"
 
       - name: Ask the studio and wait for the outcome
         env:
@@ -90,23 +98,40 @@ jobs:
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          # Whatever goes wrong, the report and the artifact still say what happened.
+          fail() {
+            jq -n --arg e "$1" '{status: "error", error: $e}' > studio-check.json
+            echo "::error::$1"
+            exit 1
+          }
           # A fresh token for every call: GitHub's expire within minutes. It is only
           # ever sent in a header, never printed.
           token() {
-            curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            curl -fsS --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
               "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$STUDIO" | jq -r .value
           }
           body=$(jq -n --arg b "$BACKEND" --arg f "$FRONTEND" --arg c "$COMMIT" --arg r "$RUN" \
             '{app: "drive", images: [$b, $f], commit: $c, run: $r}')
-          job=$(curl -fsS -X POST "$STUDIO/api/ci/checks" -H "Authorization: Bearer $(token)" \
-            -H 'Content-Type: application/json' -d "$body")
+          job=$(curl -fsS --max-time 60 -X POST "$STUDIO/api/ci/checks" -H "Authorization: Bearer $(token)" \
+            -H 'Content-Type: application/json' -d "$body") || fail "The studio did not accept the request."
           id=$(jq -r .id <<<"$job")
           echo "The studio's job: $(jq -r .url <<<"$job")"
           echo "STUDIO_JOB=$(jq -r .url <<<"$job")" >> "$GITHUB_ENV"
+          # Within the job's 100 minutes, with time left to report; a studio that stops
+          # answering ends it sooner.
+          deadline=$((SECONDS + 90 * 60))
+          misses=0
           last=""
+          status=""
           while :; do
             sleep 30
-            state=$(curl -fsS "$STUDIO/api/ci/checks/$id" -H "Authorization: Bearer $(token)") || continue
+            [ "$SECONDS" -lt "$deadline" ] || fail "No outcome from the studio within 90 minutes (last status: ${status:-none})."
+            if ! state=$(curl -fsS --max-time 30 "$STUDIO/api/ci/checks/$id" -H "Authorization: Bearer $(token)"); then
+              misses=$((misses + 1))
+              [ "$misses" -lt 10 ] || fail "The studio did not answer ten times in a row (last status: ${status:-none})."
+              continue
+            fi
+            misses=0
             status=$(jq -r .status <<<"$state")
             line="$status$(jq -r '.waiting // "" | if . == "" then "" else ": " + . end' <<<"$state")"
             [ "$line" != "$last" ] && echo "$(date -u +%H:%M) $line" && last="$line"
@@ -119,13 +144,13 @@ jobs:
         run: |
           set -euo pipefail
           f=studio-check.json
-          jq -r --arg job "$STUDIO_JOB" '
+          jq -r --arg job "${STUDIO_JOB:-}" '
             def mark: if .skip then "⏭" elif .ok then "✅" else "❌" end;
             (.result // {}) as $r |
             "## Studio release check: " +
               (if $r.total then "\($r.passed) of \($r.total) passed (\($r.percent)%)" else "no results" end),
             "",
-            "Job: \($job) · status: \(.status)" + (if .error then " · \(.error)" else "" end),
+            (if $job == "" then "No studio job" else "Job: \($job)" end) + " · status: \(.status)" + (if .error then " · \(.error)" else "" end),
             "",
             (($r.images // [])[] | "- `\(.ref)`" + (if .revision then " (commit \(.revision[0:7]))" else "" end)),
             "",

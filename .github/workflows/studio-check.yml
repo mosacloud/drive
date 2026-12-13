@@ -1,0 +1,182 @@
+name: Studio release check
+run-name: Studio release check ${{ inputs.frontend || format('of build {0}', github.event.workflow_run.run_number) }}
+
+# After every build of main on Docker Hub, the mosa.cloud studio (studio.mosa.cloud) runs
+# Drive's release check on exactly those images: it starts them, signs in as the demo
+# company's people, and has an AI judge each screen against Drive's checks. This job
+# waits for it and puts the outcome here: a summary, studio-check.json, and red when not
+# everything passed. It signals; it gates nothing (the images are already pushed).
+#
+# The studio trusts GitHub's own OIDC token for this repository's main branch: no secret
+# to keep. Run it by hand on any pushed images with "Run workflow".
+
+on:
+  workflow_run:
+    workflows: ["Docker Hub Workflow"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: "Backend image, e.g. mosacloud/drive-backend:1.2.0-mosa.106 (a digest may follow: @sha256:…)"
+        required: true
+      frontend:
+        description: "Frontend image, e.g. mosacloud/drive-frontend:1.2.0-mosa.106"
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+# No concurrency group: the studio queues its checks of an app one after another, and a
+# group would drop every pending run but the newest.
+env:
+  STUDIO: https://studio.mosa.cloud
+
+jobs:
+  check:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - name: Checkout the built commit
+        if: github.event_name == 'workflow_run'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          sparse-checkout: |
+            src/backend/pyproject.toml
+            src/frontend/apps/drive/package.json
+          sparse-checkout-cone-mode: false
+
+      - name: Images to check
+        id: images
+        env:
+          BACKEND: ${{ inputs.backend }}
+          FRONTEND: ${{ inputs.frontend }}
+          BUILD: ${{ github.event.workflow_run.run_number }}
+        run: |
+          set -euo pipefail
+          if [ -n "$BUILD" ]; then
+            # The tags the Docker Hub workflow gave this build (docker-hub.yml, "Docker meta").
+            BACKEND="mosacloud/drive-backend:$(grep -m1 'version' src/backend/pyproject.toml | cut -d'"' -f2)-mosa.$BUILD"
+            FRONTEND="mosacloud/drive-frontend:$(jq -r .version src/frontend/apps/drive/package.json)-mosa.$BUILD"
+          fi
+          # pin <variable> <repository>: checks the image in $<variable> and adds its digest,
+          # which pins exactly what was built even if the tag moves later. Not run in a
+          # subshell, so its exit ends the step.
+          pin() {
+            local name="$1" repo="$2" ref="${!1}" digest
+            if ! [[ "$ref" =~ ^$repo:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}(@sha256:[0-9a-f]{64})?$ ]]; then
+              echo "::error::Not a $repo image: $ref"
+              exit 1
+            fi
+            if [[ "$ref" != *@sha256:* ]]; then
+              digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest) || digest=""
+              if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "::error::No digest found for $ref on Docker Hub"
+                exit 1
+              fi
+              ref="$ref@$digest"
+            fi
+            printf -v "$name" '%s' "$ref"
+          }
+          pin BACKEND mosacloud/drive-backend
+          pin FRONTEND mosacloud/drive-frontend
+          echo "backend=$BACKEND" >> "$GITHUB_OUTPUT"
+          echo "frontend=$FRONTEND" >> "$GITHUB_OUTPUT"
+
+      - name: Ask the studio and wait for the outcome
+        env:
+          BACKEND: ${{ steps.images.outputs.backend }}
+          FRONTEND: ${{ steps.images.outputs.frontend }}
+          COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # Whatever goes wrong, the report and the artifact still say what happened.
+          fail() {
+            jq -n --arg e "$1" '{status: "error", error: $e}' > studio-check.json
+            echo "::error::$1"
+            exit 1
+          }
+          # A fresh token for every call: GitHub's expire within minutes. It is only
+          # ever sent in a header, never printed.
+          token() {
+            curl -fsS --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$STUDIO" | jq -r .value
+          }
+          body=$(jq -n --arg b "$BACKEND" --arg f "$FRONTEND" --arg c "$COMMIT" --arg r "$RUN" \
+            '{app: "drive", images: [$b, $f], commit: $c, run: $r}')
+          job=$(curl -fsS --max-time 60 -X POST "$STUDIO/api/ci/checks" -H "Authorization: Bearer $(token)" \
+            -H 'Content-Type: application/json' -d "$body") || fail "The studio did not accept the request."
+          id=$(jq -r .id <<<"$job")
+          echo "The studio's job: $(jq -r .url <<<"$job")"
+          echo "STUDIO_JOB=$(jq -r .url <<<"$job")" >> "$GITHUB_ENV"
+          # Within the job's 100 minutes, with time left to report; a studio that stops
+          # answering ends it sooner.
+          deadline=$((SECONDS + 90 * 60))
+          misses=0
+          last=""
+          status=""
+          while :; do
+            sleep 30
+            [ "$SECONDS" -lt "$deadline" ] || fail "No outcome from the studio within 90 minutes (last status: ${status:-none})."
+            if ! state=$(curl -fsS --max-time 30 "$STUDIO/api/ci/checks/$id" -H "Authorization: Bearer $(token)"); then
+              misses=$((misses + 1))
+              [ "$misses" -lt 10 ] || fail "The studio did not answer ten times in a row (last status: ${status:-none})."
+              continue
+            fi
+            misses=0
+            status=$(jq -r .status <<<"$state")
+            line="$status$(jq -r '.waiting // "" | if . == "" then "" else ": " + . end' <<<"$state")"
+            [ "$line" != "$last" ] && echo "$(date -u +%H:%M) $line" && last="$line"
+            case "$status" in done|failed|cancelled) break ;; esac
+          done
+          echo "$state" > studio-check.json
+
+      - name: Report
+        if: always() && hashFiles('studio-check.json') != ''
+        run: |
+          set -euo pipefail
+          f=studio-check.json
+          jq -r --arg job "${STUDIO_JOB:-}" '
+            def mark: if .skip then "⏭" elif .ok then "✅" else "❌" end;
+            (.result // {}) as $r |
+            "## Studio release check: " +
+              (if $r.total then "\($r.passed) of \($r.total) passed (\($r.percent)%)" else "no results" end),
+            "",
+            (if $job == "" then "No studio job" else "Job: \($job)" end) + " · status: \(.status)" + (if .error then " · \(.error)" else "" end),
+            "",
+            (($r.images // [])[] | "- `\(.ref)`" + (if .revision then " (commit \(.revision[0:7]))" else "" end)),
+            "",
+            (if ($r.checks // []) | length > 0 then
+              "| | Check | What failed |", "| --- | --- | --- |",
+              ($r.checks[] | "| \(mark) | \(.name | gsub("\\|"; "\\|")) | " +
+                ((.skip // .error // ([.verdicts[]? | select(.pass | not) | .expectation + ": " + .why] | join("<br>")))
+                  | gsub("\\|"; "\\|") | gsub("\n"; " ")) + " |")
+            else empty end),
+            "",
+            (if (.findings // []) | length > 0 then
+              "### Findings", "",
+              (.findings[] | "- " + (if .kind then "**\(.kind)**: " else "" end) + .text +
+                (if .reproduce then " _(\(.reproduce))_" else "" end))
+            else empty end)
+          ' "$f" >> "$GITHUB_STEP_SUMMARY"
+          # Each failed check as an annotation on the run.
+          jq -r '(.result.checks // [])[] | select((.ok | not) and (.skip | not)) |
+            "::error title=Studio: \(.name)::" +
+            ((.error // ([.verdicts[]? | select(.pass | not) | .expectation] | join("; ")))
+              | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$f"
+          jq -e '.result.ok == true' "$f" > /dev/null || { echo "Not every check passed."; exit 1; }
+
+      - name: Keep the results
+        if: always() && hashFiles('studio-check.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-check
+          path: studio-check.json

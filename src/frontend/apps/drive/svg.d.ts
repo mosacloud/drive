@@ -30,3 +30,4 @@ declare module "*.webp" {
 
 declare module "*.scss";
 
+declare module "*.css";
